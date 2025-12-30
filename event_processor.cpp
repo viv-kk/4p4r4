@@ -16,6 +16,80 @@ EventProcessor::EventProcessor(const Vector<string>& filters)
     : exclude_patterns(filters) {
 }
 
+SecurityEvent EventProcessor::processEvent(SecurityEvent& base_event,
+                                          const string& log_line,
+                                          const string& agent_id) {
+    // Используем переданное базовое событие, а не создаем новое
+    SecurityEvent event = base_event;
+    
+    if (shouldExclude(log_line)) {
+        return event; 
+    }
+    cout << "\n[PROCESS_EVENT] ==================================" << endl;
+    cout << "[PROCESS_EVENT] Source: " << event.source << endl;
+    cout << "[PROCESS_EVENT] Line: " << log_line.substr(0, 150) << endl;
+    
+    cout << "[PROCESS_EVENT] Processing: source=" << event.source 
+         << ", user=" << event.user << ", line='" << log_line.substr(0, 100) << "'" << endl;
+    
+    // Обновляем поля, которые должны быть сгенерированы при обработке
+    event.agent_id = agent_id;
+    
+    if (event.hostname.empty()) {
+        char hostname[256];
+        gethostname(hostname, sizeof(hostname));
+        event.hostname = hostname;
+    }
+    
+    // ВСЕГДА генерируем timestamp ПРИ ОБРАБОТКЕ
+    auto now = chrono::system_clock::now();
+    auto time_t_now = chrono::system_clock::to_time_t(now);
+    stringstream ss;
+    ss << put_time(gmtime(&time_t_now), "%Y-%m-%dT%H:%M:%SZ");
+    event.timestamp = ss.str();
+    cout << "[PROCESS_EVENT] Generated timestamp: " << event.timestamp << endl;
+    
+    // Обрабатываем специальные источники
+    if (event.source == "auditd") {
+        processAuditdDetails(log_line, event);
+    } else if (event.source == "syslog" || event.source == "auth") {
+        processSyslogDetails(log_line, event);
+    } else if (event.source == "bash_history" || event.source == "bash_history_user") { 
+        // Используем имя пользователя, установленное в LogCollector, без перезаписи
+        string username = event.user;
+        processBashHistoryDetails(log_line, event, username);
+    }
+    
+    // Если не определились поля - устанавливаем по умолчанию
+    if (event.event_type.empty()) {
+        event.event_type = determineEventType(event.source, log_line);
+    }
+    
+    if (event.severity.empty()) {
+        event.severity = determineSeverity(event.event_type, log_line);
+    }
+    
+    if (event.user.empty() || event.user == "unknown") {
+        event.user = extractUser(log_line);
+    }
+    
+    if (event.process.empty() || event.process == "unknown") {
+        event.process = extractProcess(log_line);
+    }
+    
+    if (event.command.empty()) {
+        event.command = extractCommand(log_line);
+    }
+    
+    cout << "[PROCESS_EVENT] Final: type=" << event.event_type 
+         << ", severity=" << event.severity 
+         << ", user=" << event.user
+         << ", process=" << event.process << endl;
+    cout << "[PROCESS_EVENT] ==================================\n" << endl;
+    
+    return event;
+}
+
 string generateEventId(const SecurityEvent& event) {
     string unique_str = event.timestamp + event.source + event.raw_log;
     
@@ -65,10 +139,8 @@ SecurityEvent EventProcessor::processLogLine(const string& source,
     } else if (source == "syslog" || source == "auth") {
         processSyslogDetails(log_line, event);
     } else if (source == "bash_history" || source == "bash_history_user") { 
-        string username = "unknown";
-        if (source == "bash_history") username = "root";
-        else if (source == "bash_history_user") username = "user"; 
-        
+        // Используем имя пользователя, установленное в LogCollector, без перезаписи
+        string username = event.user;
         processBashHistoryDetails(log_line, event, username);
     }
     
@@ -81,11 +153,11 @@ SecurityEvent EventProcessor::processLogLine(const string& source,
         event.severity = determineSeverity(event.event_type, log_line);
     }
     
-    if (event.user.empty()) {
+    if (event.user.empty() || event.user == "unknown") {
         event.user = extractUser(log_line);
     }
     
-    if (event.process.empty()) {
+    if (event.process.empty() || event.process == "unknown") {
         event.process = extractProcess(log_line);
     }
     
@@ -110,20 +182,31 @@ void EventProcessor::processAuditdDetails(const string& log_line, SecurityEvent&
     // НЕ парсим timestamp из audit лога!
     // Только извлекаем другие поля
     
-    event.event_type = extractAuditdField(log_line, "type");
     if (event.event_type.empty()) {
-        event.event_type = determineEventType("auditd", log_line);
+        event.event_type = extractAuditdField(log_line, "type");
+        if (event.event_type.empty()) {
+            event.event_type = determineEventType("auditd", log_line);
+        }
     }
     
-    event.user = extractAuditdField(log_line, "auid");
-    if (event.user.empty() || event.user == "unset") {
-        event.user = extractAuditdField(log_line, "uid");
+    if (event.user.empty() || event.user == "unknown" || event.user == "unset") {
+        event.user = extractAuditdField(log_line, "auid");
+        if (event.user.empty() || event.user == "unset") {
+            event.user = extractAuditdField(log_line, "uid");
+        }
     }
     
-    event.process = extractAuditdField(log_line, "exe");
-    event.command = extractAuditdField(log_line, "cmd");
+    if (event.process.empty() || event.process == "unknown") {
+        event.process = extractAuditdField(log_line, "exe");
+    }
     
-    event.severity = determineSeverity(event.event_type, log_line);
+    if (event.command.empty()) {
+        event.command = extractAuditdField(log_line, "cmd");
+    }
+    
+    if (event.severity.empty()) {
+        event.severity = determineSeverity(event.event_type, log_line);
+    }
     
     cout << "[AUDITD] Result: type=" << event.event_type 
          << ", user=" << event.user 
@@ -145,14 +228,30 @@ void EventProcessor::processSyslogDetails(const string& log_line, SecurityEvent&
     
     if (regex_search(log_line, match, syslog_regex) && match.size() > 4) {
         string log_hostname = match[1].str();
-        event.process = match[2].str();
+        
+        // Устанавливаем только если еще не установлено
+        if (event.process.empty() || event.process == "unknown") {
+            event.process = match[2].str();
+        }
+        
         string pid = match[3].str();
         string message = match[4].str();
         
-        event.event_type = determineEventType("syslog", message);
-        event.severity = determineSeverity(event.event_type, message);
-        event.user = extractUser(message);
-        event.command = extractCommand(message);
+        if (event.event_type.empty()) {
+            event.event_type = determineEventType("syslog", message);
+        }
+        
+        if (event.severity.empty()) {
+            event.severity = determineSeverity(event.event_type, message);
+        }
+        
+        if (event.user.empty() || event.user == "unknown") {
+            event.user = extractUser(message);
+        }
+        
+        if (event.command.empty()) {
+            event.command = extractCommand(message);
+        }
         
         cout << "[SYSLOG] Parsed: process=" << event.process 
              << ", pid=" << pid 
@@ -177,11 +276,26 @@ void EventProcessor::processBashHistoryDetails(const string& log_line,
         return;
     }
     
-    event.user = username.empty() ? "unknown" : username;
-    event.event_type = "shell_command";
-    event.severity = determineSeverity("shell_command", log_line); 
-    event.process = "bash";
-    event.command = log_line;
+    // Устанавливаем только если еще не установлено
+    if (event.user.empty() || event.user == "unknown") {
+        event.user = username.empty() ? "unknown" : username;
+    }
+    
+    if (event.event_type.empty()) {
+        event.event_type = "shell_command";
+    }
+    
+    if (event.severity.empty()) {
+        event.severity = determineSeverity("shell_command", log_line); 
+    }
+    
+    if (event.process.empty() || event.process == "unknown") {
+        event.process = "bash";
+    }
+    
+    if (event.command.empty()) {
+        event.command = log_line;
+    }
 }
 
 // Удалите старые функции processAuditdLog, processSyslog, processBashHistory

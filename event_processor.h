@@ -23,6 +23,10 @@ public:
                                const std::string& log_line,
                                const std::string& agent_id);
     
+    SecurityEvent processEvent(SecurityEvent& base_event,
+                              const std::string& log_line,
+                              const std::string& agent_id);
+    
     SecurityEvent processAuditdLog(const std::string& log_line, const std::string& agent_id);
     SecurityEvent processSyslog(const std::string& log_line, const std::string& agent_id);
     SecurityEvent processBashHistory(const std::string& log_line, const std::string& agent_id, 
