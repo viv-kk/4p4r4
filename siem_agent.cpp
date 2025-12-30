@@ -330,6 +330,20 @@ LogCollector::~LogCollector() {
 }
 
 string LogCollector::extractUsernameFromPath(const string& path) {    
+    // Проверяем формат /home/username/.bash_history или /home/username/bash_history
+    size_t home_pos = path.rfind("/home/");
+    if (home_pos != string::npos) {
+        size_t after_home = home_pos + 6; // длина "/home/"
+        size_t next_slash = path.find('/', after_home);
+        if (next_slash != string::npos) {
+            string username = path.substr(after_home, next_slash - after_home);
+            if (!username.empty() && username != "." && username != "..") {
+                return username;
+            }
+        }
+    }
+    
+    // Если не нашли формат /home/username/, пробуем общий подход
     size_t last_slash = path.find_last_of('/');
     if (last_slash == string::npos || last_slash == 0) {
         return "unknown";
@@ -340,7 +354,12 @@ string LogCollector::extractUsernameFromPath(const string& path) {
         return "unknown";
     }
     
-    return path.substr(prev_slash + 1, last_slash - prev_slash - 1);
+    string username = path.substr(prev_slash + 1, last_slash - prev_slash - 1);
+    if (!username.empty() && username != "." && username != "..") {
+        return username;
+    }
+    
+    return "unknown";
 }
 
 bool LogCollector::setupInotify() {
@@ -570,6 +589,11 @@ Vector<SecurityEvent> LogCollector::readFromSpecificPath(const string& specific_
         SecurityEvent event;
         event.source = source_name;
         event.raw_log = line;
+        
+        if (source_name.find("bash_history") != string::npos) {
+            event.user = extractUsernameFromPath(specific_path);
+        }
+        
         events.push_back(event);
         lines_read++;
     }
@@ -1031,8 +1055,8 @@ void SIEMAgent::monitoringLoop() {
                      << collectors[i]->getSourceName() << endl;
 
                 for (size_t j = 0; j < raw_events.size(); j++) {
-                    SecurityEvent processed = processor->processLogLine(
-                        raw_events[j].source,
+                    SecurityEvent processed = processor->processEvent(
+                        raw_events[j],
                         raw_events[j].raw_log,
                         config.agent_id
                     );
